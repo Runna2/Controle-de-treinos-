@@ -1,0 +1,6 @@
+{
+  "name": "Forma",
+  "description": "Aplicativo pessoal de bem-estar, treinos em casa, atividades físicas e acompanhamento de evolução.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
