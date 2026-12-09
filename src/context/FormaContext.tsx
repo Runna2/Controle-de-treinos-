@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { createInitialSampleState } from '../data/sampleData';
 import {
   ActivityLog,
@@ -9,8 +9,14 @@ import {
   WorkoutLog,
   WorkoutTemplate,
 } from '../types/forma';
-
-const STORAGE_KEY = 'forma_wellness_state_v1';
+import {
+  loadFromIndexedDb,
+  loadFromLocalStorageSync,
+  normalizePersistedState,
+  requestPersistentStorage,
+  saveToIndexedDb,
+  saveToLocalStorageSync,
+} from '../utils/storage';
 
 interface FormaContextValue {
   isHydrated: boolean;
@@ -45,48 +51,35 @@ interface FormaContextValue {
   updatePreferences: (partial: Partial<AppPreferences>) => void;
   clearSampleRecords: () => void;
   restoreSampleData: () => void;
+  importBackupData: (rawJson: string) => { ok: boolean; message: string };
 }
 
 const FormaContext = createContext<FormaContextValue | null>(null);
 
-function loadStateFromStorage(): { state: FormaPersistedState; error: string | null } {
-  try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
-    if (!raw) {
-      return { state: createInitialSampleState(), error: null };
-    }
-    const parsed = JSON.parse(raw) as Partial<FormaPersistedState>;
-    if (!parsed || !Array.isArray(parsed.workouts) || !parsed.preferences) {
-      return { state: createInitialSampleState(), error: null };
-    }
-    return {
-      state: {
-        version: 1,
-        workouts: parsed.workouts,
-        workoutLogs: Array.isArray(parsed.workoutLogs) ? parsed.workoutLogs : [],
-        activities: Array.isArray(parsed.activities) ? parsed.activities : [],
-        bodyMetrics: Array.isArray(parsed.bodyMetrics) ? parsed.bodyMetrics : [],
-        preferences: {
-          userName: parsed.preferences.userName ?? '',
-          weeklyWorkoutGoal: parsed.preferences.weeklyWorkoutGoal ?? 2,
-          sampleDataCleared: Boolean(parsed.preferences.sampleDataCleared),
-        },
-      },
-      error: null,
-    };
-  } catch {
-    return {
-      state: createInitialSampleState(),
-      error: 'Não foi possível ler os dados salvos neste navegador. Iniciamos com os planos padrão.',
+export function FormaProvider({ children }: { children: React.ReactNode }) {
+  // Synchronously check localStorage on initial render so user records are immediately available
+  const initialSync = useRef<{
+    state: FormaPersistedState;
+    foundInLocal: boolean;
+    error: string | null;
+  } | null>(null);
+
+  if (initialSync.current === null) {
+    const loaded = loadFromLocalStorageSync();
+    initialSync.current = {
+      state: loaded.state ?? createInitialSampleState(),
+      foundInLocal: loaded.state !== null,
+      error: loaded.error,
     };
   }
-}
 
-export function FormaProvider({ children }: { children: React.ReactNode }) {
-  const [isHydrated, setIsHydrated] = useState(false);
-  const [storageError, setStorageError] = useState<string | null>(null);
+  const [isHydrated, setIsHydrated] = useState<boolean>(initialSync.current.foundInLocal);
+  const [storageError, setStorageError] = useState<string | null>(initialSync.current.error);
   const [activeTab, setActiveTab] = useState<NavTab>('inicio');
-  const [state, setState] = useState<FormaPersistedState>(() => createInitialSampleState());
+  const [state, setState] = useState<FormaPersistedState>(initialSync.current.state);
+
+  const stateRef = useRef<FormaPersistedState>(state);
+  stateRef.current = state;
 
   // Global flow modals
   const [activeWorkoutSession, setActiveWorkoutSession] = useState<WorkoutTemplate | null>(null);
@@ -95,25 +88,69 @@ export function FormaProvider({ children }: { children: React.ReactNode }) {
   const [isActivityModalOpen, setIsActivityModalOpen] = useState(false);
   const [activityModalDefaultDate, setActivityModalDefaultDate] = useState<string | null>(null);
 
-  useEffect(() => {
-    const loaded = loadStateFromStorage();
-    setState(loaded.state);
-    setStorageError(loaded.error);
-    const timer = window.setTimeout(() => setIsHydrated(true), 120);
-    return () => window.clearTimeout(timer);
+  const persistNow = useCallback((nextState: FormaPersistedState) => {
+    const err = saveToLocalStorageSync(nextState);
+    setStorageError(err);
+    void saveToIndexedDb(nextState);
   }, []);
 
+  // Helper that updates state AND persists synchronously so mobile tab closes never lose data
+  const updateAndPersist = useCallback(
+    (updater: (prev: FormaPersistedState) => FormaPersistedState) => {
+      setState((prev) => {
+        const next = updater(prev);
+        stateRef.current = next;
+        persistNow(next);
+        return next;
+      });
+    },
+    [persistNow]
+  );
+
+  // On mount: request persistent storage & recover from IndexedDB if localStorage was empty
   useEffect(() => {
-    if (!isHydrated) return;
-    try {
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-      if (storageError) setStorageError(null);
-    } catch {
-      setStorageError(
-        'Não foi possível salvar no armazenamento local do navegador. Verifique o espaço disponível.'
-      );
+    let active = true;
+    void requestPersistentStorage();
+
+    if (initialSync.current?.foundInLocal) {
+      // Ensure IndexedDB mirror is up-to-date
+      void saveToIndexedDb(stateRef.current);
+      setIsHydrated(true);
+    } else {
+      void loadFromIndexedDb().then((idbState) => {
+        if (!active) return;
+        if (idbState) {
+          stateRef.current = idbState;
+          setState(idbState);
+          saveToLocalStorageSync(idbState);
+        } else {
+          // Persist initial sample state so first visit is also stably stored
+          persistNow(stateRef.current);
+        }
+        setIsHydrated(true);
+      });
     }
-  }, [state, isHydrated, storageError]);
+
+    const flushOnHide = () => {
+      saveToLocalStorageSync(stateRef.current);
+      void saveToIndexedDb(stateRef.current);
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        flushOnHide();
+      }
+    };
+
+    window.addEventListener('pagehide', flushOnHide);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    return () => {
+      active = false;
+      window.removeEventListener('pagehide', flushOnHide);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [persistNow]);
 
   const hasAnySampleRecords =
     state.workoutLogs.some((l) => l.isSample) ||
@@ -121,7 +158,7 @@ export function FormaProvider({ children }: { children: React.ReactNode }) {
     state.bodyMetrics.some((m) => m.isSample);
 
   const saveWorkoutTemplate = (workout: WorkoutTemplate) => {
-    setState((prev) => {
+    updateAndPersist((prev) => {
       const exists = prev.workouts.some((w) => w.id === workout.id);
       const workouts = exists
         ? prev.workouts.map((w) => (w.id === workout.id ? workout : w))
@@ -131,14 +168,14 @@ export function FormaProvider({ children }: { children: React.ReactNode }) {
   };
 
   const deleteWorkoutTemplate = (workoutId: string) => {
-    setState((prev) => ({
+    updateAndPersist((prev) => ({
       ...prev,
       workouts: prev.workouts.filter((w) => w.id !== workoutId),
     }));
   };
 
   const toggleWorkoutScheduledDay = (workoutId: string, dayIndex: number) => {
-    setState((prev) => ({
+    updateAndPersist((prev) => ({
       ...prev,
       workouts: prev.workouts.map((w) => {
         if (w.id !== workoutId) return w;
@@ -157,14 +194,14 @@ export function FormaProvider({ children }: { children: React.ReactNode }) {
       id: `wlog-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       isSample: false,
     };
-    setState((prev) => ({
+    updateAndPersist((prev) => ({
       ...prev,
       workoutLogs: [entry, ...prev.workoutLogs],
     }));
   };
 
   const deleteWorkoutLog = (logId: string) => {
-    setState((prev) => ({
+    updateAndPersist((prev) => ({
       ...prev,
       workoutLogs: prev.workoutLogs.filter((l) => l.id !== logId),
     }));
@@ -176,14 +213,14 @@ export function FormaProvider({ children }: { children: React.ReactNode }) {
       id: `act-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       isSample: false,
     };
-    setState((prev) => ({
+    updateAndPersist((prev) => ({
       ...prev,
       activities: [entry, ...prev.activities].sort((a, b) => b.date.localeCompare(a.date)),
     }));
   };
 
   const deleteActivity = (activityId: string) => {
-    setState((prev) => ({
+    updateAndPersist((prev) => ({
       ...prev,
       activities: prev.activities.filter((a) => a.id !== activityId),
     }));
@@ -195,28 +232,28 @@ export function FormaProvider({ children }: { children: React.ReactNode }) {
       id: `met-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       isSample: false,
     };
-    setState((prev) => ({
+    updateAndPersist((prev) => ({
       ...prev,
       bodyMetrics: [...prev.bodyMetrics, entry].sort((a, b) => a.date.localeCompare(b.date)),
     }));
   };
 
   const deleteBodyMetric = (metricId: string) => {
-    setState((prev) => ({
+    updateAndPersist((prev) => ({
       ...prev,
       bodyMetrics: prev.bodyMetrics.filter((m) => m.id !== metricId),
     }));
   };
 
   const updatePreferences = (partial: Partial<AppPreferences>) => {
-    setState((prev) => ({
+    updateAndPersist((prev) => ({
       ...prev,
       preferences: { ...prev.preferences, ...partial },
     }));
   };
 
   const clearSampleRecords = () => {
-    setState((prev) => ({
+    updateAndPersist((prev) => ({
       ...prev,
       workoutLogs: prev.workoutLogs.filter((l) => !l.isSample),
       activities: prev.activities.filter((a) => !a.isSample),
@@ -227,7 +264,7 @@ export function FormaProvider({ children }: { children: React.ReactNode }) {
 
   const restoreSampleData = () => {
     const fresh = createInitialSampleState();
-    setState((prev) => ({
+    updateAndPersist((prev) => ({
       ...prev,
       workoutLogs: [
         ...prev.workoutLogs.filter((l) => !l.isSample),
@@ -243,6 +280,29 @@ export function FormaProvider({ children }: { children: React.ReactNode }) {
       ].sort((a, b) => a.date.localeCompare(b.date)),
       preferences: { ...prev.preferences, sampleDataCleared: false },
     }));
+  };
+
+  const importBackupData = (rawJson: string): { ok: boolean; message: string } => {
+    try {
+      const parsed = JSON.parse(rawJson);
+      const normalized = normalizePersistedState(parsed);
+      if (!normalized) {
+        return {
+          ok: false,
+          message: 'O arquivo selecionado não parece ser um backup válido do Forma.',
+        };
+      }
+      updateAndPersist(() => normalized);
+      return {
+        ok: true,
+        message: 'Backup restaurado com sucesso neste dispositivo.',
+      };
+    } catch {
+      return {
+        ok: false,
+        message: 'Não foi possível ler o arquivo JSON de backup.',
+      };
+    }
   };
 
   return (
@@ -293,6 +353,7 @@ export function FormaProvider({ children }: { children: React.ReactNode }) {
         updatePreferences,
         clearSampleRecords,
         restoreSampleData,
+        importBackupData,
       }}
     >
       {children}

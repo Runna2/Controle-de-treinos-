@@ -1,18 +1,21 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import {
   Activity,
   AlertCircle,
   Apple,
   BarChart3,
+  Download,
   Dumbbell,
   Home,
   Info,
   Plus,
   RotateCcw,
   Trash2,
+  Upload,
 } from 'lucide-react';
 import { useForma } from '../context/FormaContext';
 import { NavTab } from '../types/forma';
+import { toIsoDateString } from '../utils/date';
 
 interface NavItemConfig {
   id: NavTab;
@@ -56,13 +59,49 @@ export function Layout({ children }: { children: React.ReactNode }) {
     restoreSampleData,
     openActivityModal,
     openCreateWorkout,
+    importBackupData,
   } = useForma();
 
   const [confirmClearSample, setConfirmClearSample] = useState(false);
+  const [backupFeedback, setBackupFeedback] = useState<{ ok: boolean; message: string } | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const handleClearSample = () => {
     clearSampleRecords();
     setConfirmClearSample(false);
+  };
+
+  const handleExportBackup = () => {
+    try {
+      const json = JSON.stringify(state, null, 2);
+      const blob = new Blob([json], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `forma-backup-${toIsoDateString(new Date())}.json`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+      setBackupFeedback({ ok: true, message: 'Backup baixado no dispositivo.' });
+      window.setTimeout(() => setBackupFeedback(null), 3500);
+    } catch {
+      setBackupFeedback({ ok: false, message: 'Não foi possível gerar o arquivo de backup.' });
+    }
+  };
+
+  const handleImportFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const content = typeof reader.result === 'string' ? reader.result : '';
+      const result = importBackupData(content);
+      setBackupFeedback(result);
+      window.setTimeout(() => setBackupFeedback(null), 4000);
+    };
+    reader.readAsText(file);
+    e.target.value = '';
   };
 
   return (
@@ -119,11 +158,30 @@ export function Layout({ children }: { children: React.ReactNode }) {
           </nav>
         </div>
 
-        {/* Local storage honesty note & sample data controls */}
-        <div className="pt-6 border-t border-[#E5E2DC] space-y-3 px-2">
+        {/* Local storage honesty note, backup & sample data controls */}
+        <div className="pt-5 border-t border-[#E5E2DC] space-y-2.5 px-2">
           <p className="text-xs leading-relaxed text-[#838C85]">
-            Dados salvos localmente neste navegador. Sem sincronização entre dispositivos nesta versão.
+            Seus treinos e registros ficam salvos neste aparelho e navegador. Para trocar de aparelho ou garantir uma cópia extra, use o backup local.
           </p>
+
+          <div className="grid grid-cols-2 gap-1.5">
+            <button
+              type="button"
+              onClick={handleExportBackup}
+              className="min-h-[38px] px-2.5 py-1.5 rounded-lg text-xs font-medium text-[#1E2420] bg-[#F8F7F4] border border-[#E5E2DC] hover:bg-[#F1EFEA] transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap"
+            >
+              <Download className="w-3.5 h-3.5 text-[#52725D]" />
+              <span>Exportar</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              className="min-h-[38px] px-2.5 py-1.5 rounded-lg text-xs font-medium text-[#1E2420] bg-[#F8F7F4] border border-[#E5E2DC] hover:bg-[#F1EFEA] transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap"
+            >
+              <Upload className="w-3.5 h-3.5 text-[#52725D]" />
+              <span>Restaurar</span>
+            </button>
+          </div>
 
           {hasAnySampleRecords ? (
             !confirmClearSample ? (
@@ -172,6 +230,15 @@ export function Layout({ children }: { children: React.ReactNode }) {
           )}
         </div>
       </aside>
+
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept="application/json,.json"
+        onChange={handleImportFile}
+        className="hidden"
+        aria-label="Importar arquivo de backup JSON"
+      />
 
       {/* Main Content Area */}
       <div className="flex-1 min-w-0 flex flex-col">
@@ -256,6 +323,20 @@ export function Layout({ children }: { children: React.ReactNode }) {
             </div>
           )}
 
+          {/* Backup feedback */}
+          {backupFeedback && (
+            <div
+              role="status"
+              className={`px-4 py-3 rounded-2xl border text-xs ${
+                backupFeedback.ok
+                  ? 'bg-[#EAF0EC] border-[#52725D]/30 text-[#1E2420]'
+                  : 'bg-red-50 border-red-200 text-red-800'
+              }`}
+            >
+              {backupFeedback.message}
+            </div>
+          )}
+
           {/* Loading Skeleton */}
           {!isHydrated ? (
             <div className="space-y-6 animate-pulse" aria-label="Carregando conteúdo">
@@ -268,7 +349,34 @@ export function Layout({ children }: { children: React.ReactNode }) {
               <div className="h-56 rounded-2xl bg-[#EAE8E2]" />
             </div>
           ) : (
-            children
+            <>
+              {children}
+
+              {/* Mobile Data & Backup Section */}
+              <section className="lg:hidden bg-[#FFFFFF] border border-[#E5E2DC] rounded-2xl p-4 space-y-3">
+                <p className="text-xs text-[#5C655E] leading-relaxed">
+                  Seus registros ficam salvos localmente neste celular (no mesmo navegador e endereço). Faça uma cópia de segurança quando desejar.
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={handleExportBackup}
+                    className="min-h-[40px] px-3.5 py-2 rounded-xl bg-[#F8F7F4] border border-[#E5E2DC] text-xs font-medium text-[#1E2420] flex items-center gap-1.5"
+                  >
+                    <Download className="w-3.5 h-3.5 text-[#52725D]" />
+                    <span>Exportar backup</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    className="min-h-[40px] px-3.5 py-2 rounded-xl bg-[#F8F7F4] border border-[#E5E2DC] text-xs font-medium text-[#1E2420] flex items-center gap-1.5"
+                  >
+                    <Upload className="w-3.5 h-3.5 text-[#52725D]" />
+                    <span>Restaurar backup</span>
+                  </button>
+                </div>
+              </section>
+            </>
           )}
         </main>
       </div>
